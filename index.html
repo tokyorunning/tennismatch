@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>Teams NEO Match Pro v0.91</title>
+    <title>Teams NEO Match Pro v0.92</title>
     <style>
         :root {
             --main-green: #2c8a4b;
@@ -241,11 +241,21 @@
             margin-top: 30px;
             line-height: 1.5;
         }
+        
+        /* 統計情報 (デバッグ用だが便利なので表示) */
+        .stats-info {
+            font-size: 11px;
+            color: #666;
+            background: #eee;
+            padding: 2px 5px;
+            border-radius: 3px;
+            margin-left: 5px;
+        }
     </style>
 </head>
 <body>
 
-    <header>🎾Teams NEO Match Pro🎾 v0.91</header>
+    <header>🎾 Teams NEO Match Pro 🎾 v0.92</header>
 
     <div class="container">
         
@@ -301,6 +311,9 @@
             </div>
 
             <button onclick="generateMatches()" class="btn-generate">🎲 対戦表を作成</button>
+            <div style="text-align:center; font-size:11px; color:#666; margin-top:5px;">
+                ※休憩した人は次回優先的に選ばれます。
+            </div>
         </div>
 
         <!-- 進行中のマッチ -->
@@ -315,7 +328,7 @@
         <div class="card" style="margin-top:20px;">
             <div class="card-header">
                 <span>📋 試合記録 (最新20件)</span>
-                <button onclick="resetHistory()" class="btn-reset">記録リセット</button>
+                <button onclick="resetHistory()" class="btn-reset">記録・統計リセット</button>
             </div>
             <div id="history-list" class="history-list">
                 <!-- 記録アイテム -->
@@ -333,6 +346,8 @@
         // グローバル状態変数
         let currentMatches = [];
         let matchHistory = [];
+        // 公平性のための統計データ { "名前": { played: 0, lastWasRest: false } }
+        let playerStats = {}; 
 
         // 初期化およびロード
         document.addEventListener('DOMContentLoaded', () => {
@@ -341,105 +356,150 @@
             renderMatches();
             renderHistory();
 
-            // 名前入力時のカウント更新リスナー
             document.getElementById('playerNames').addEventListener('input', () => {
                 updateNameCount();
-                saveData(); // 入力中に自動保存
+                saveData(); 
             });
         });
 
-        // 2. 参加者数入力によるUI更新
+        // UI更新関数群
         function updatePlayerPlaceholder() {
             const countInput = document.getElementById('playerCountInput');
             let count = parseInt(countInput.value);
-            
-            // エラーメッセージ初期化
             document.getElementById('countError').style.display = 'none';
-            
             if (isNaN(count)) count = 0;
             document.getElementById('targetNameCount').textContent = count;
-
-            // 名前入力欄の例示テキスト更新 (UX)
             updateNameCount();
         }
 
-        // 名前数リアルタイムチェック
         function updateNameCount() {
             const text = document.getElementById('playerNames').value;
-            // カンマ(,)、改行(\n)、読点(、)ですべて区切るように修正
             const names = text.split(/,|\n|、/).map(s => s.trim()).filter(s => s !== "");
             document.getElementById('currentNameCount').textContent = names.length;
             document.getElementById('nameMismatchError').style.display = 'none';
         }
 
-        // 検証ロジック更新
-        function updateValidation() {
-            // モード変更時に特記事項があれば処理 (現在はなし)
+        function updateValidation() { }
+
+        // ★ 公平な選抜ロジック (Weight-based Selection)
+        function getFairSelection(allNames, neededCount) {
+            // 1. 統計データがないプレイヤーを初期化
+            allNames.forEach(name => {
+                if (!playerStats[name]) {
+                    playerStats[name] = { played: 0, lastWasRest: false };
+                }
+            });
+
+            // 2. スコア計算
+            let candidates = allNames.map(name => {
+                let stat = playerStats[name];
+                let score = 0;
+
+                // ルールA: 前回休憩した人は超優先 (+1000点)
+                if (stat.lastWasRest) {
+                    score += 1000; 
+                }
+
+                // ルールB: 試合数が多いほど優先度を下げる (-50点/試合)
+                // これにより試合数が少ない人が自然と選ばれる
+                score -= (stat.played * 50);
+
+                // ルールC: ランダム要素 (0~10点)
+                // 試合数が同じ人同士の順位をランダムにする
+                score += Math.random() * 10;
+
+                return { name: name, score: score };
+            });
+
+            // 3. スコアが高い順にソート
+            candidates.sort((a, b) => b.score - a.score);
+
+            // 4. 選抜と待機に分ける
+            const selectedObj = candidates.slice(0, neededCount);
+            const waitingObj = candidates.slice(neededCount);
+            
+            const selectedNames = selectedObj.map(c => c.name);
+            const waitingNames = waitingObj.map(c => c.name);
+
+            return { selectedNames, waitingNames };
+        }
+
+        // 選抜グループ内でのペア決めシャッフル
+        function shuffleArray(array) {
+            for (let i = array.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [array[i], array[j]] = [array[j], array[i]];
+            }
+            return array;
         }
 
         // --- 核心: 対戦表作成ロジック ---
         function generateMatches() {
-            // 1. 設定値の取得
+            // 設定取得
             const mode = document.querySelector('input[name="gameMode"]:checked').value;
             const targetCount = parseInt(document.getElementById('playerCountInput').value);
             const courtLimit = parseInt(document.querySelector('input[name="courtCount"]:checked').value);
             const nameText = document.getElementById('playerNames').value;
             
-            // ここでも読点(、)に対応
-            let players = nameText.split(/,|\n|、/).map(s => s.trim()).filter(s => s !== "");
+            let allPlayers = nameText.split(/,|\n|、/).map(s => s.trim()).filter(s => s !== "");
 
-            // 2. 検証 (Validation)
+            // 検証
             const countError = document.getElementById('countError');
             const nameError = document.getElementById('nameMismatchError');
-            
             countError.style.display = 'none';
             nameError.style.display = 'none';
 
-            // 2-1. 数字範囲チェック
             if (isNaN(targetCount) || targetCount < 3 || targetCount > 12) {
                 countError.style.display = 'block';
                 alert("参加者数は3名以上12名以下で設定してください。");
                 return;
             }
-
-            // 2-2. ダブルス最小人数チェック
             if (mode === 'double' && targetCount < 4) {
                 alert("ダブルスは最低4名が必要です。");
                 return;
             }
-
-            // 2-3. 入力された名前数チェック
-            if (players.length !== targetCount) {
+            if (allPlayers.length !== targetCount) {
                 nameError.style.display = 'block';
-                alert(`設定人数(${targetCount}名)と入力数(${players.length}名)が一致しません。`);
+                alert(`設定人数(${targetCount}名)と入力数(${allPlayers.length}名)が一致しません。`);
                 return;
             }
 
-            // 3. ロジック実行
-            // シャッフル
-            for (let i = players.length - 1; i > 0; i--) {
-                const j = Math.floor(Math.random() * (i + 1));
-                [players[i], players[j]] = [players[j], players[i]];
+            // --- 公平選抜ロジック実行 ---
+            
+            // 必要な総人数を計算
+            let playersPerCourt = (mode === 'double') ? 4 : 2;
+            let totalNeeded = playersPerCourt * courtLimit;
+            
+            // もし参加者が足りない場合は、可能な限り埋める
+            if (totalNeeded > allPlayers.length) {
+                // コートを減らすなどの調整が必要だが、ここでは単に全員選ぶ
+                totalNeeded = allPlayers.length; 
+                // (モードによっては端数が出るが、後続処理でコートが作られなくなる)
             }
 
-            currentMatches = []; // 初期化
-            let playersCopy = [...players]; // 待機者処理のためコピーを使用
+            // 公平に選抜
+            const selection = getFairSelection(allPlayers, totalNeeded);
+            let selectedPool = selection.selectedNames;
+            let waitingPool = selection.waitingNames;
+
+            // 選ばれた人たちだけでシャッフル (パートナー決め)
+            selectedPool = shuffleArray(selectedPool);
+
+            currentMatches = []; 
+            let matchIndex = 0;
 
             // コート割り当て
             for (let c = 1; c <= courtLimit; c++) {
-                // 必要な人数: ダブルス(4), シングルス(2)
-                const needed = (mode === 'double') ? 4 : 2;
-
-                if (playersCopy.length >= needed) {
+                if (selectedPool.length >= playersPerCourt) {
                     const teamA = [];
                     const teamB = [];
                     
                     if (mode === 'double') {
-                        teamA.push(playersCopy.shift(), playersCopy.shift());
-                        teamB.push(playersCopy.shift(), playersCopy.shift());
+                        teamA.push(selectedPool.shift(), selectedPool.shift());
+                        teamB.push(selectedPool.shift(), selectedPool.shift());
                     } else {
-                        teamA.push(playersCopy.shift());
-                        teamB.push(playersCopy.shift());
+                        teamA.push(selectedPool.shift());
+                        teamB.push(selectedPool.shift());
                     }
 
                     currentMatches.push({
@@ -451,21 +511,52 @@
                         scoreA: '',
                         scoreB: ''
                     });
-                } else {
-                    // コート2面希望だが人数不足の場合 -> ループ終了または空コートメッセージ処理はレンダリングで
+                    matchIndex++;
                 }
             }
 
-            // 残りの人数は待機
-            if (playersCopy.length > 0) {
+            // 待機者リスト作成
+            // 余った人(selectedPoolの残り)も待機に回す
+            waitingPool = waitingPool.concat(selectedPool);
+            
+            if (waitingPool.length > 0) {
                 currentMatches.push({
                     isWaiting: true,
-                    players: playersCopy
+                    players: waitingPool
                 });
             }
 
+            // ★ 統計データの更新 (選ばれた人はplayed+1, 休んだ人はlastWasRest=true)
+            updateStats(currentMatches, waitingPool);
+
             saveData();
             renderMatches();
+        }
+
+        // 統計データの更新
+        function updateStats(matches, waitingPool) {
+            // まず全員の lastWasRest を false にリセットしたいが、
+            // 今回休んだ人だけ true にする方が管理しやすい
+            
+            // 試合に出た人をカウントアップ
+            matches.forEach(m => {
+                if (!m.isWaiting) {
+                    const players = m.teamA.concat(m.teamB);
+                    players.forEach(name => {
+                        if (playerStats[name]) {
+                            playerStats[name].played += 1;
+                            playerStats[name].lastWasRest = false; // 試合したので休憩フラグ解除
+                        }
+                    });
+                }
+            });
+
+            // 休憩した人のフラグを立てる
+            waitingPool.forEach(name => {
+                if (playerStats[name]) {
+                    playerStats[name].lastWasRest = true; // 次回優先フラグ
+                }
+            });
         }
 
         // レンダリング: 進行中のマッチ
@@ -487,7 +578,6 @@
                         </div>
                     `;
                 } else {
-                    // シングルス/ダブルスによる表示調整
                     const teamAText = match.teamA.join('<br>');
                     const teamBText = match.teamB.join('<br>');
                     const modeLabel = match.mode === 'double' ? 'ダブルス' : 'シングルス';
@@ -516,21 +606,18 @@
             });
         }
 
-        // スコア保存
         function updateScore(index, team, value) {
             if (team === 'A') currentMatches[index].scoreA = value;
             else currentMatches[index].scoreB = value;
             saveData();
         }
 
-        // 試合終了
         function finishMatch(index) {
             const match = currentMatches[index];
             if (!match.scoreA || !match.scoreB) {
                 if(!confirm("スコア入力なしで終了しますか？")) return;
             }
 
-            // 履歴追加 (最大20件保持)
             const historyItem = {
                 time: new Date().toLocaleTimeString('ja-JP', {hour:'2-digit', minute:'2-digit'}),
                 ...match
@@ -538,10 +625,9 @@
             
             matchHistory.unshift(historyItem);
             if (matchHistory.length > 20) {
-                matchHistory = matchHistory.slice(0, 20); // 20件まででカット
+                matchHistory = matchHistory.slice(0, 20); 
             }
 
-            // 進行中リストから削除
             currentMatches.splice(index, 1);
             
             saveData();
@@ -549,7 +635,6 @@
             renderHistory();
         }
 
-        // レンダリング: 履歴
         function renderHistory() {
             const container = document.getElementById('history-list');
             container.innerHTML = "";
@@ -578,27 +663,26 @@
             });
         }
 
-        // 履歴リセット
         function resetHistory() {
-            if(confirm("すべての試合記録を削除しますか？")) {
+            if(confirm("すべての試合記録と公平性データをリセットしますか？\n(新しいセッションを開始します)")) {
                 matchHistory = [];
+                playerStats = {}; // 統計もリセット
                 saveData();
                 renderHistory();
             }
         }
 
-        // データ保存
         function saveData() {
-            // キー名をjpに変更して韓国語版とデータが混ざらないようにしました
             localStorage.setItem('tp_jp_mode', document.querySelector('input[name="gameMode"]:checked').value);
             localStorage.setItem('tp_jp_count', document.getElementById('playerCountInput').value);
             localStorage.setItem('tp_jp_court', document.querySelector('input[name="courtCount"]:checked').value);
             localStorage.setItem('tp_jp_names', document.getElementById('playerNames').value);
             localStorage.setItem('tp_jp_matches', JSON.stringify(currentMatches));
             localStorage.setItem('tp_jp_history', JSON.stringify(matchHistory));
+            // 統計データも保存
+            localStorage.setItem('tp_jp_stats', JSON.stringify(playerStats));
         }
 
-        // データロード
         function loadData() {
             const mode = localStorage.getItem('tp_jp_mode');
             if(mode) document.querySelector(`input[name="gameMode"][value="${mode}"]`).checked = true;
@@ -617,8 +701,13 @@
 
             const history = localStorage.getItem('tp_jp_history');
             if(history) matchHistory = JSON.parse(history);
+
+            // 統計ロード
+            const stats = localStorage.getItem('tp_jp_stats');
+            if(stats) playerStats = JSON.parse(stats);
         }
     </script>
 </body>
 </html>
+
 
